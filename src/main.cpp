@@ -11,6 +11,7 @@
 #include "flip.h"
 #include "hardware/display.h"
 #include "hardware/board.h"
+#include "hardware/imu.h"
 
 // ─────────────────────────────────────────────────────────────
 //  物理模式与数据结构
@@ -427,8 +428,8 @@ static void triggerBatteryDisplay() {
     int screenH = (currentMode == MODE_FLIP) ? 135 : 240;
     
     float ax = 0.0f, ay = 0.0f, az = 0.0f;
-    if (M5.Imu.isEnabled()) {
-        M5.Imu.getAccel(&ax, &ay, &az);
+    if (hardware::imu::isEnabled()) {
+        hardware::imu::getAccel(&ax, &ay, &az);
     }
     float cgx, cgy;
     if (screenW > screenH) {
@@ -575,7 +576,7 @@ inline float distSq(float dx, float dy) { return dx * dx + dy * dy; }
 static void physicsStepBOTTLE(float dt) {
     if (!bottleFluid) return;
     float ax, ay, az;
-    M5.Imu.getAccel(&ax, &ay, &az);
+    hardware::imu::getAccel(&ax, &ay, &az);
     float gx = -ay;
     float gy = -ax;
     if (fabsf(gx) < IMU_DEADZONE) gx = 0;
@@ -869,10 +870,10 @@ void setup() {
 
     hardware::display().setRotation(1); hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
     M5.Speaker.begin(); M5.Speaker.setVolume(SYSTEM_VOLUME);
-    canvas.createSprite(SCREEN_W, SCREEN_H); M5.Imu.init();
+    canvas.createSprite(SCREEN_W, SCREEN_H); hardware::imu::init();
     
     // 初始化随机数种子，增加随机性
-    randomSeed(millis() + M5.Imu.getAccel(&imuGX, &imuGY, &imuGX)); 
+    randomSeed(millis() + hardware::imu::getAccel(&imuGX, &imuGY, &imuGX)); 
     
     updateCharacterSprite();
     Serial.printf("System Initialized. Character Count: %d\n", CHARACTER_COUNT);
@@ -989,8 +990,8 @@ void loop() {
         btnBLongPressed = false; // 重置长按标志
     }
 
-    if (M5.Imu.isEnabled()) {
-        M5.Imu.update(); float ax, ay, az; M5.Imu.getAccel(&ax, &ay, &az);
+    if (hardware::imu::isEnabled()) {
+        hardware::imu::update(); float ax, ay, az; hardware::imu::getAccel(&ax, &ay, &az);
         
         // ── 休眠逻辑 ──────────────────────────────────────────────
         static bool isSleeping = false;

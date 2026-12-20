@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "../hardware/display.h"
 #include "../hardware/board.h"
+#include "../hardware/imu.h"
 
 lgfx::LGFX_Device& display = hardware::display();
 
@@ -11,7 +12,7 @@ void setup()
 
     Serial.println();
     Serial.println("==============================");
-    Serial.println("LiquidDuck Waveshare Board HAL Smoke Test");
+    Serial.println("LiquidDuck Waveshare IMU HAL Smoke Test");
     Serial.println("==============================");
 
     Serial.printf(
@@ -80,6 +81,17 @@ void setup()
     display.fillRect(105, 160, 30, 20, TFT_GREEN);
     display.fillRect(140, 160, 30, 20, TFT_BLUE);
 
+    Serial.println("Initialising IMU...");
+
+    if (hardware::imu::init())
+    {
+        Serial.println("PASS: IMU initialised");
+    }
+    else
+    {
+        Serial.println("FAIL: IMU initialisation");
+    }
+
     Serial.println("Display test pattern drawn");
     Serial.println("SETUP COMPLETE");
     Serial.println("==============================");
@@ -87,6 +99,38 @@ void setup()
 
 void loop()
 {
+    float ax = 0.0f;
+    float ay = 0.0f;
+    float az = 0.0f;
+
+    hardware::imu::update();
+
+    if (hardware::imu::getAccel(&ax, &ay, &az))
+    {
+        float magnitude = sqrtf(
+            ax * ax +
+            ay * ay +
+            az * az
+        );
+
+        Serial.printf(
+            "Accel X: %+.3f g | "
+            "Y: %+.3f g | "
+            "Z: %+.3f g | "
+            "Magnitude: %.3f g\n",
+            ax,
+            ay,
+            az,
+            magnitude
+        );
+    }
+    else
+    {
+        Serial.println(
+            "WARNING: No valid IMU sample"
+        );
+    }
+
     Serial.printf(
         "Heartbeat: %lu sec | Heap: %lu | PSRAM: %lu\n",
         millis() / 1000UL,
