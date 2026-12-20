@@ -1,4 +1,5 @@
 #include "flip.h"
+#include "circle_boundary.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -72,6 +73,9 @@ struct FlipFluid {
     int push_iters;
     int pressure_iters;
     float flip_ratio;
+
+    // Zero radius keeps the original rectangular tank.
+    float circle_x, circle_y, circle_radius;
 };
 
 static float rand01(void) {
@@ -220,6 +224,73 @@ static void handle_particle_collisions(int n, float* pos, float* vel,
         pos[2 * i + 0] = x;
         pos[2 * i + 1] = y;
     }
+}
+
+void flip_constrain_circle(FlipFluid* f) {
+    if (!f || f->circle_radius <= f->particle_radius) return;
+
+    const float limit = f->circle_radius - f->particle_radius;
+    for (int i = 0; i < f->num_particles; ++i) {
+        const float impact = constrain_to_circle(
+            f->particle_pos[2*i], f->particle_pos[2*i + 1],
+            f->particle_vel[2*i], f->particle_vel[2*i + 1],
+            f->circle_x, f->circle_y, limit, 0.0f);
+        if (impact > flip_boundary_energy) flip_boundary_energy = impact;
+    }
+}
+
+void flip_set_circle(FlipFluid* f, float cx, float cy, float radius) {
+    if (!f || !isfinite(cx) || !isfinite(cy) ||
+        !isfinite(radius) || radius <= f->particle_radius) return;
+
+    f->circle_x = cx;
+    f->circle_y = cy;
+    f->circle_radius = radius;
+
+    const float limit = radius - f->particle_radius;
+    const float limit2 = limit * limit;
+
+    // The solver still uses square cells. Exclude cells that do not
+    // intersect the allowed particle-centre region, retaining the padding.
+    for (int i = 0; i < f->f_num_x; ++i) {
+        for (int j = 0; j < f->f_num_y; ++j) {
+            const int idx = i * f->f_num_y + j;
+            if (i == 0 || j == 0 || i == f->f_num_x - 1 ||
+                j == f->f_num_y - 1) {
+                f->s[idx] = 0.0f;
+                continue;
+            }
+            const float dx = fmaxf(0.0f,
+                fabsf((i + 0.5f) * f->h - cx) - 0.5f * f->h);
+            const float dy = fmaxf(0.0f,
+                fabsf((j + 0.5f) * f->h - cy) - 0.5f * f->h);
+            f->s[idx] = (dx * dx + dy * dy <= limit2) ? 1.0f : 0.0f;
+        }
+    }
+
+    // Remove initially hidden particles instead of piling them onto the rim.
+    int kept = 0;
+    for (int i = 0; i < f->num_particles; ++i) {
+        const float x = f->particle_pos[2*i];
+        const float y = f->particle_pos[2*i + 1];
+        const float dx = x - cx;
+        const float dy = y - cy;
+        if (dx * dx + dy * dy > limit2) continue;
+
+        f->particle_pos[2*kept] = x;
+        f->particle_pos[2*kept + 1] = y;
+        f->particle_vel[2*kept] = f->particle_vel[2*i];
+        f->particle_vel[2*kept + 1] = f->particle_vel[2*i + 1];
+        ++kept;
+    }
+    if (kept == 0 && f->max_particles > 0) {
+        f->particle_pos[0] = cx;
+        f->particle_pos[1] = cy;
+        f->particle_vel[0] = f->particle_vel[1] = 0.0f;
+        kept = 1;
+    }
+    f->num_particles = f->base_particles = kept;
+    f->particle_rest_density = 0.0f;
 }
 
 static void update_particle_density(int num_particles, float* pos,
@@ -657,6 +728,7 @@ void flip_step(FlipFluid* f, float dt, float gx, float gy) {
                          f->cell_particle_ids, f->push_iters);
     handle_particle_collisions(f->num_particles, f->particle_pos, f->particle_vel,
                                f->f_inv_spacing, f->f_num_x, f->f_num_y, f->particle_radius);
+    flip_constrain_circle(f);
     transfer_velocities(1, f->flip_ratio, f->num_particles, f->particle_pos, f->particle_vel,
                         f->u, f->v, f->du, f->dv, f->prev_u, f->prev_v, f->cell_type, f->s,
                         f->f_num_x, f->f_num_y, f->h, f->f_inv_spacing,
@@ -737,6 +809,7 @@ void flip_set_tide_level(FlipFluid* f, float tide_level,
     }
 
     f->num_particles = desired;
+    flip_constrain_circle(f);
 }
 
 void flip_get_particles(const FlipFluid* f, int* out_num, float** out_pos, float** out_vel) {

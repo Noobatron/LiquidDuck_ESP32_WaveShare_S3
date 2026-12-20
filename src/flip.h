@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include "circle_boundary.h"
 extern "C" {
 #endif
 
@@ -16,6 +17,13 @@ FlipFluid* flip_create(float sim_w, float sim_h, int visible_w, int visible_h, f
 void flip_destroy(FlipFluid* f);
 
 void flip_step(FlipFluid* f, float dt, float gx, float gy);
+
+// Configure an optional circular tank immediately after creation.
+// Coordinates and radius are in simulation units.
+void flip_set_circle(FlipFluid* f, float cx, float cy, float radius);
+
+// Constrain particles after external position changes (e.g. duck collisions).
+void flip_constrain_circle(FlipFluid* f);
 
 // 获取可见网格（布局为 out_grid[x * visible_h + y]）
 void flip_get_led_grid(const FlipFluid* f, float* out_grid, int visible_w, int visible_h);

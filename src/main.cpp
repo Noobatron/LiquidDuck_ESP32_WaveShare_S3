@@ -139,6 +139,18 @@ void updateClouds(float dt) {
         clouds[0].vx -= nx * floatAwayPush; clouds[0].vy -= ny * floatAwayPush;
         clouds[1].vx += nx * floatAwayPush; clouds[1].vy += ny * floatAwayPush;
     }
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    if (currentMode == MODE_FLIP) {
+        for (int i = 0; i < 2; ++i) {
+            // Allow room for both side circles in the cloud sprite.
+            const float radius = SCREEN_W * 0.5f - 2.0f - clouds[i].size * 1.6f;
+            constrain_to_circle(clouds[i].x, clouds[i].y,
+                clouds[i].vx, clouds[i].vy,
+                SCREEN_W * 0.5f, SCREEN_H * 0.5f, radius, 0.5f);
+        }
+    }
+#endif
 }
 
 void drawClouds(M5Canvas* cv) {
@@ -791,6 +803,23 @@ static void physicsStepFLIP(float dt) {
     float dnvy = (duck.y - duck.lastY) * invDt;
     duck.vx = dnvx * 0.98f; 
     duck.vy = dnvy * 0.98f;
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    // The sprite's rotated bounding radius can exceed its collision radius.
+    const auto& asset = CHARACTER_REGISTRY[currentCharacterIndex];
+    const float w = (float)asset.width;
+    const float h = (float)asset.height;
+    const float visualRadius = 0.5f * sqrtf(w*w + h*h) / flip_scale_x;
+    const float objectRadius = fmaxf(charRadius, visualRadius);
+    const float tankRadius = (SCREEN_W * 0.5f - 2.0f) / flip_scale_x;
+    constrain_to_circle(duck.x, duck.y, duck.vx, duck.vy,
+        screen_to_sim_x(SCREEN_W * 0.5f),
+        screen_to_sim_y(SCREEN_H * 0.5f),
+        tankRadius - objectRadius, 0.5f);
+
+    // The duck collision loop may have displaced particles after flip_step().
+    flip_constrain_circle(fluid);
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -877,6 +906,18 @@ static void initParticlesFLIP() {
     flip_tank_h = flip_h * (sim_num_y_d - 1);
     flip_scale_x = (float)SCREEN_W / (flip_tank_w - flip_h);
     flip_scale_y = (float)SCREEN_H / (flip_tank_h - flip_h);
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    // Convert the visible screen circle into simulation coordinates.
+    flip_set_circle(fluid,
+        screen_to_sim_x(SCREEN_W * 0.5f),
+        screen_to_sim_y(SCREEN_H * 0.5f),
+        (SCREEN_W * 0.5f - 2.0f) / flip_scale_x);
+    int kept = 0;
+    flip_get_particles(fluid, &kept, nullptr, nullptr);
+    particleColors.resize(kept > 500 ? 500 : kept);
+    Serial.printf("Circular tank: %d particles\n", kept);
+#endif
 
     float startRadius = CHARACTER_REGISTRY[0].radius;
     duck.x = duck.lastX = screen_to_sim_x(SCREEN_W / 2.0f); 
@@ -1167,7 +1208,7 @@ void loop() {
 
         #ifdef LIQUIDDUCK_WAVESHARE
 
-            float rawX = -ay;
+            float rawX = ay;
             float rawY = -ax;
 
         #else
