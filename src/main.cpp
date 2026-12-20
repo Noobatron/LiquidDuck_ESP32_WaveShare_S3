@@ -86,8 +86,8 @@ void updateClouds(float dt) {
         
         // 边界环绕
         float margin = clouds[i].size * 2.0f;
-        int cw = (currentMode == MODE_BOTTLE) ? 135 : 240;
-        int ch = (currentMode == MODE_BOTTLE) ? 240 : 135;
+        int cw = (currentMode == MODE_BOTTLE) ? 135 : SCREEN_W;
+        int ch = (currentMode == MODE_BOTTLE) ? 240 : SCREEN_H;
         
         // 彻底取消所有轴的环绕逻辑，改为全反弹，确保横竖屏下都不会“穿越”
         if (clouds[i].x < margin / 2.0f) {

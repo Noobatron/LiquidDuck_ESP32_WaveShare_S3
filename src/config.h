@@ -19,8 +19,18 @@ static constexpr float  DUCK_ROT_DAMPING   = 0.32f; // 【姿态回归阻尼】 
 /**
  * [2. 空间网格优化参数 - 高性能碰撞解算核心 (FLIP)]
  */
-static constexpr int    FLIP_GRID_W        = 22;    // 【FLIP 水平解算网格】调低此值 -> 网格变粗 -> 海洋球体积变大！
-static constexpr int    FLIP_GRID_H        = 12;    // 【FLIP 垂直解算网格】调低此值 -> 网格变粗 -> 海洋球体积变大！
+// Hardware-specific FLIP simulation grid.
+#ifdef LIQUIDDUCK_WAVESHARE
+
+static constexpr int FLIP_GRID_W = 22;
+static constexpr int FLIP_GRID_H = 22;
+
+#else
+
+static constexpr int FLIP_GRID_W = 22;
+static constexpr int FLIP_GRID_H = 12;
+
+#endif
 static constexpr float  FLUID_FILL_RATIO   = 0.68f;  // 【流体填充比例】 配合大球，适当调低比例
 static constexpr int    FLIP_PUSH_ITERS    = 1;     // 【FLIP 粒子推离迭代】 调低为 1，让粒子在撞击时允许瞬间挤压，从而像水花一样喷射
 static constexpr int    FLIP_PRESSURE_ITERS= 40;    // 【FLIP 压力迭代】 决定流体的“不可压缩性”。值越大流体越“硬”且体积保持越好，但更耗 CPU；值越低流体越像“海绵”会被重力压缩。12 是兼顾帧率与物理体积的推荐值。
@@ -141,8 +151,18 @@ static constexpr float    WAKE_IMU_THRESHOLD   = 3.0f;   // 【唤醒晃动阈�
 static constexpr uint32_t SLEEP_TIMEOUT_MS     = 60000;  // 【休眠超时时间】静止多长时间后进入休眠（毫秒）
 
 // 硬件定义
+// Hardware-specific screen dimensions.
+#ifdef LIQUIDDUCK_WAVESHARE
+
+static constexpr int SCREEN_W = 240;
+static constexpr int SCREEN_H = 240;
+
+#else
+
 static constexpr int SCREEN_W = 240;
 static constexpr int SCREEN_H = 135;
+
+#endif
 
 
 /**
