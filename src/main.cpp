@@ -3,7 +3,8 @@
  * 旋转互动版：实现鸭子不倒翁动态效果
  */
 
-#include <M5Cardputer.h>
+#include <Arduino.h>
+#include <M5GFX.h>
 #include <vector>
 #include <cmath>
 #include "config.h"      
@@ -12,6 +13,7 @@
 #include "hardware/display.h"
 #include "hardware/board.h"
 #include "hardware/imu.h"
+#include "hardware/peripherals.h"
 
 // ─────────────────────────────────────────────────────────────
 //  物理模式与数据结构
@@ -391,11 +393,12 @@ static int      lockedCx = 0, lockedCy = 0;  // 触发本次显示时锁定的�
 static uint32_t lastBattSampleMs = 0;
 
 static void updateBatteryFilter() {
+    if (!hardware::power::available()) return;
     uint32_t now = millis();
     if (now - lastBattSampleMs < 500 && filteredBatteryPercent >= 0.0f) return;
     lastBattSampleMs = now;
 
-    int rawLevel = M5.Power.getBatteryLevel();
+    int rawLevel = hardware::power::getBatteryLevel();
     if (rawLevel < 0) rawLevel = 0;
     if (rawLevel > 100) rawLevel = 100;
 
@@ -408,11 +411,12 @@ static void updateBatteryFilter() {
 }
 
 static void triggerBatteryDisplay() {
+    if (!hardware::power::available()) return;
     updateBatteryFilter();
     
     // 1. 锁定电量数值
     if (filteredBatteryPercent < 0.0f) {
-        int raw = M5.Power.getBatteryLevel();
+        int raw = hardware::power::getBatteryLevel();
         if (raw < 0) raw = 0; if (raw > 100) raw = 100;
         filteredBatteryPercent = (float)raw;
     }
@@ -421,7 +425,7 @@ static void triggerBatteryDisplay() {
     if (lockedDisplayBattLevel > 100) lockedDisplayBattLevel = 100;
 
     // 2. 锁定充电状态 (解决充电检测高频跳变导致字符+号抖动闪烁的问题)
-    lockedIsCharging = M5.Power.isCharging();
+    lockedIsCharging = hardware::power::isCharging();
 
     // 3. 锁定方位与旋转角度
     int screenW = (currentMode == MODE_FLIP) ? 240 : 135;
@@ -525,7 +529,8 @@ static void drawBatteryStatus(M5Canvas* cv) {
 //  音效生成逻辑
 // ─────────────────────────────────────────────────────────────
 static void playKeyTone() {
-    if (SYSTEM_VOLUME == 0) return;
+    if (!hardware::audio::available() || SYSTEM_VOLUME == 0)
+    return;
     int midi = C_MAJOR_SCALE[random(C_MAJOR_SCALE.size())] + 12; 
     double freq = 440.0 * pow(2.0, (midi - 69) / 12.0);
     float durationSec = 0.04f; 
@@ -539,11 +544,12 @@ static void playKeyTone() {
         int16_t val = (int16_t)(amp * sin(2.0 * M_PI * freq * i / sampleRate));
         buffer[i * 2] = val; buffer[i * 2 + 1] = val;
     }
-    M5.Speaker.playRaw(buffer.data(), buffer.size(), sampleRate, true, 1, 0);
+    hardware::audio::playRaw(buffer.data(), buffer.size(), sampleRate, true, 1, 0);
 }
 
 static void playCollisionSound(float energy) {
-    if (SYSTEM_VOLUME == 0) return;
+    if (!hardware::audio::available() || SYSTEM_VOLUME == 0)
+    return;
     // 根据能量动态决定频率 (1200Hz ~ 2200Hz)
     float ratio = fminf(1.0f, sqrtf(energy) / sqrtf(VIBR_ENERGY_LIMIT));
     double freq = 1200.0 + (ratio * 1000.0);
@@ -562,7 +568,7 @@ static void playCollisionSound(float energy) {
         colBuffer[i * 2] = val; colBuffer[i * 2 + 1] = val;
     }
     // 播放到通道 1
-    M5.Speaker.playRaw(colBuffer, realCount * 2, sampleRate, true, 1, 1);
+    hardware::audio::playRaw(colBuffer, realCount * 2, sampleRate, true, 1, 1);
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -657,7 +663,10 @@ static void renderFrameBOTTLE() {
         }
     }
     drawBatteryStatus(&canvas);
-    canvas.pushSprite(0, 0);
+    canvas.pushSprite(
+    (hardware::display().width() - canvas.width()) / 2,
+    (hardware::display().height() - canvas.height()) / 2
+);
 }
 
 static void triggerExplosionFLIP() {
@@ -707,7 +716,10 @@ static void renderFrameFLIP() {
     duckSprite.pushRotateZoom(&canvas, dx, dy, duck.angle, 1.0f, 1.0f, 0x0001);
     
     drawBatteryStatus(&canvas);
-    canvas.pushSprite(0, 0);
+    canvas.pushSprite(
+    (hardware::display().width() - canvas.width()) / 2,
+    (hardware::display().height() - canvas.height()) / 2
+);
 }
 
 extern float flip_boundary_energy;
@@ -784,17 +796,23 @@ static void physicsStepFLIP(float dt) {
 // ─────────────────────────────────────────────────────────────
 //  震动引擎
 // ─────────────────────────────────────────────────────────────
-static void initVibrator() {
-    // 关键：先强制拉低引脚，防止 GPIO 浮空导致上电即震动
-    pinMode(VIBR_PIN, OUTPUT);
-    digitalWrite(VIBR_PIN, LOW);
-    // 再挂载 PWM 通道
-    ledcSetup(VIBR_PWM_CHANNEL, VIBR_PWM_FREQ, VIBR_PWM_BITS);
-    ledcAttachPin(VIBR_PIN, VIBR_PWM_CHANNEL);
-    ledcWrite(VIBR_PWM_CHANNEL, 0); // 确保 PWM 输出为零
+static void initVibrator()
+{
+    hardware::vibration::begin(
+        VIBR_PIN,
+        VIBR_PWM_CHANNEL,
+        VIBR_PWM_FREQ,
+        VIBR_PWM_BITS
+    );
 }
 
 static void updateVibrator() {
+        if (!hardware::vibration::available())
+    {
+        frameEnergy = 0.0f;
+        vibrLevel = 0.0f;
+        return;
+    }
     static uint32_t lastVibrMs = 0;
     uint32_t now = millis();
     if (now - lastVibrMs < VIBR_UPDATE_MS) return;
@@ -824,7 +842,10 @@ static void updateVibrator() {
         // [新增] 只有在这一帧确实有物理碰撞时才触发音效
         if (currentImpact > 0) playCollisionSound(currentImpact);
     }
-    ledcWrite(VIBR_PWM_CHANNEL, pwmOut);
+    hardware::vibration::write(
+    VIBR_PWM_CHANNEL,
+    pwmOut
+);
 
     frameEnergy = 0.0f; // 采集完成，清零等待下一帧
 }
@@ -863,45 +884,139 @@ static void initParticlesFLIP() {
     duck.vx = duck.vy = 0.0f; duck.angle = duck.aVel = 0.0f;
 }
 
-void setup() {
-    // ★ 首要任务：在一切初始化之前，将 Hat2 总线所有可能的控制引脚全部强制拉低
-    // 防止 GPIO 浮空导致振动模块上电即启动
+void setup()
+{
+#ifdef LIQUIDDUCK_WAVESHARE
+
+    Serial.begin(115200);
+    delay(1000);
+
+    Serial.println();
+    Serial.println("==============================");
+    Serial.println("LiquidDuck Waveshare Application");
+    Serial.println("==============================");
+
+    Serial.printf("Initial heap: %lu bytes\n",
+        (unsigned long)ESP.getFreeHeap());
+
+    Serial.printf("Initial PSRAM: %lu bytes\n",
+        (unsigned long)ESP.getFreePsram());
+
+#endif
+
+    // Initialise hardware.
     hardware::begin();
 
-    hardware::display().setRotation(1); hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
-    M5.Speaker.begin(); M5.Speaker.setVolume(SYSTEM_VOLUME);
-    canvas.createSprite(SCREEN_W, SCREEN_H); hardware::imu::init();
-    
-    // 初始化随机数种子，增加随机性
-    randomSeed(millis() + hardware::imu::getAccel(&imuGX, &imuGY, &imuGX)); 
-    
+#ifdef LIQUIDDUCK_WAVESHARE
+    hardware::display().setRotation(0);
+#else
+    hardware::display().setRotation(1);
+#endif
+
+    hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    hardware::display().fillScreen(TFT_BLACK);
+#endif
+
+    // Initialise audio.
+    hardware::audio::begin();
+    hardware::audio::setVolume(SYSTEM_VOLUME);
+
+    // Allocate the application framebuffer.
+    if (!canvas.createSprite(SCREEN_W, SCREEN_H))
+    {
+        Serial.println("FAIL: Canvas allocation");
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.printf(
+        "PASS: Canvas allocated: %d x %d\n",
+        canvas.width(),
+        canvas.height()
+    );
+
+    // Initialise motion sensor.
+    bool imuReady = hardware::imu::init();
+
+    Serial.println(
+        imuReady ?
+        "PASS: IMU initialised" :
+        "WARNING: IMU initialisation failed"
+    );
+
+    randomSeed(micros());
+
+    // Initialise character graphics.
     updateCharacterSprite();
-    Serial.printf("System Initialized. Character Count: %d\n", CHARACTER_COUNT);
-    
+
+    Serial.printf(
+        "Character Count: %d\n",
+        CHARACTER_COUNT
+    );
+
+    // Initialise simulation.
     initClouds();
-    if (currentMode == MODE_FLIP) {
+
+    if (currentMode == MODE_FLIP)
+    {
         initParticlesFLIP();
-    } else {
+
+        if (!fluid)
+        {
+            Serial.println("FAIL: FLIP initialisation");
+
+            while (true)
+            {
+                delay(1000);
+            }
+        }
+
+        Serial.println("PASS: FLIP initialised");
+    }
+    else
+    {
         initFluidForMode(currentMode);
     }
 
-    
+    // Initialise particle graphics.
     updateBallSprites(currentBallThemeIndex);
-    currentBgColor = BALL_THEMES[currentBallThemeIndex].defaultBg;
+
+    currentBgColor =
+        BALL_THEMES[currentBallThemeIndex].defaultBg;
+
     initVibrator();
     updateBatteryFilter();
+
     fpsLastMs = millis();
+
+#ifdef LIQUIDDUCK_WAVESHARE
+
+    Serial.printf("Free heap: %lu bytes\n",
+        (unsigned long)ESP.getFreeHeap());
+
+    Serial.printf("Free PSRAM: %lu bytes\n",
+        (unsigned long)ESP.getFreePsram());
+
+    Serial.println("SETUP COMPLETE");
+    Serial.println("==============================");
+
+#endif
 }
 
 void loop() {
-    M5.update(); // 统一使用 M5Unified 的更新逻辑
+    hardware::input::update(); // 统一使用 M5Unified 的更新逻辑
     updateBatteryFilter(); // 持续平稳后台滤波
     static bool lastKbdPressed = false;
 
     
     // 兼容判定：Cardputer 键盘按下 OR 任何设备的 BtnA (StickS3 正面按键) 按下
-    bool currentKbdPressed = M5Cardputer.Keyboard.isPressed();
-    bool btnAPressed = M5.BtnA.wasPressed();
+    bool currentKbdPressed = hardware::input::keyboardPressed();
+    bool btnAPressed = hardware::input::buttonAPressed();
     
     if ((currentKbdPressed && !lastKbdPressed) || btnAPressed) {
         switch (currentMode) {
@@ -926,13 +1041,13 @@ void loop() {
     static bool btnBLongPressed = false;
     
     // 只要按下 BtnB 即刻唤醒/延长电量显示 3 秒
-    if (M5.BtnB.wasPressed()) {
+    if (hardware::input::buttonBPressed()) {
         triggerBatteryDisplay();
     }
 
     // 处理按下过程中的长按判定
-    if (M5.BtnB.isPressed()) {
-        if (!btnBLongPressed && M5.BtnB.pressedFor(LONG_PRESS_MS)) {
+    if (hardware::input::buttonBDown()) {
+        if (!btnBLongPressed && hardware::input::buttonBHeldFor(LONG_PRESS_MS)) {
             btnBLongPressed = true;
             triggerBatteryDisplay();
             // 长按：切换模式
@@ -973,7 +1088,7 @@ void loop() {
     }
     
     // 处理释放时的逻辑
-    if (M5.BtnB.wasReleased()) {
+    if (hardware::input::buttonBReleased()) {
         triggerBatteryDisplay();
         if (!btnBLongPressed) {
             // 短按：
@@ -991,7 +1106,29 @@ void loop() {
     }
 
     if (hardware::imu::isEnabled()) {
-        hardware::imu::update(); float ax, ay, az; hardware::imu::getAccel(&ax, &ay, &az);
+        hardware::imu::update();
+
+        float ax = 0.0f;
+        float ay = 0.0f;
+        float az = 0.0f;
+
+        bool accelValid = hardware::imu::getAccel(
+            &ax, &ay, &az
+        );
+
+        #ifdef LIQUIDDUCK_WAVESHARE
+
+        if (!accelValid)
+        {
+            ax = 0.0f;
+            ay = 0.0f;
+            az = 0.0f;
+
+            imuGX = 0.0f;
+            imuGY = 0.0f;
+        }
+
+        #endif
         
         // ── 休眠逻辑 ──────────────────────────────────────────────
         static bool isSleeping = false;
@@ -1001,8 +1138,8 @@ void loop() {
         float deltaA = sqrtf(powf(ax - lastAx, 2) + powf(ay - lastAy, 2) + powf(az - lastAz, 2));
         lastAx = ax; lastAy = ay; lastAz = az;
 
-        bool isCharging = M5.Power.isCharging();
-        bool hasInput = M5Cardputer.Keyboard.isPressed() || M5.BtnA.wasPressed() || M5.BtnB.wasPressed();
+        bool isCharging = hardware::power::isCharging();
+        bool hasInput = hardware::input::keyboardPressed() || hardware::input::buttonAPressed() || hardware::input::buttonBPressed();
 
         if (isSleeping) {
             if (deltaA > WAKE_IMU_THRESHOLD || hasInput) {
@@ -1019,7 +1156,8 @@ void loop() {
                 lastMotionMs = millis();
             }
 
-            if (millis() - lastMotionMs > SLEEP_TIMEOUT_MS) {
+            if (hardware::power::available() &&
+                millis() - lastMotionMs > SLEEP_TIMEOUT_MS) {
                 isSleeping = true;
                 hardware::display().setBrightness(0);
                 hardware::display().sleep();
@@ -1027,8 +1165,17 @@ void loop() {
             }
         }
 
-        float rawX = -ax;
-        float rawY = ay;
+        #ifdef LIQUIDDUCK_WAVESHARE
+
+            float rawX = -ay;
+            float rawY = -ax;
+
+        #else
+
+            float rawX = -ax;
+            float rawY = ay;
+
+#endif
         
         // 【死区过滤】完全复刻原项目的静止防沸腾机制
         if (fabsf(rawX) < IMU_DEADZONE) rawX = 0.0f;
@@ -1071,6 +1218,28 @@ void loop() {
     if (currentMode == MODE_FLIP) renderFrameFLIP();
     else renderFrameBOTTLE();
     updateVibrator(); // 震动引擎：每帧采集能量并更新 PWM 输出
-    fpsCount++; uint32_t now = millis();
-    if (now - fpsLastMs >= 1000) { fpsDisplay = fpsCount; fpsCount = 0; fpsLastMs = now; }
+    fpsCount++;
+
+        uint32_t now = millis();
+
+        if (now - fpsLastMs >= 1000)
+        {
+            fpsDisplay = fpsCount;
+            fpsCount = 0;
+            fpsLastMs = now;
+
+        #ifdef LIQUIDDUCK_WAVESHARE
+
+            Serial.printf(
+                "FPS: %d | Heap: %lu | PSRAM: %lu | "
+                "Gravity X: %.1f | Gravity Y: %.1f\n",
+                fpsDisplay,
+                (unsigned long)ESP.getFreeHeap(),
+                (unsigned long)ESP.getFreePsram(),
+                imuGX,
+                imuGY
+            );
+
+        #endif
+}
 }
