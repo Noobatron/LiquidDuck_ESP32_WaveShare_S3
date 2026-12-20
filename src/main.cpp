@@ -9,6 +9,7 @@
 #include "config.h"      
 #include "character_assets.h"
 #include "flip.h"
+#include "hardware/display.h"
 
 
 // ─────────────────────────────────────────────────────────────
@@ -272,8 +273,8 @@ static std::vector<uint8_t> particleColors;
 static float    frameEnergy = 0.0f;  // 当前帧累积的碰撞能量
 static float    vibrLevel   = 0.0f;  // 经低通滤波后的平滑震动强度输出
 
-static M5Canvas canvas(&M5Cardputer.Display);
-static M5Canvas duckSprite(&M5Cardputer.Display);
+static M5Canvas canvas(&hardware::display());
+static M5Canvas duckSprite(&hardware::display());
 static M5Canvas ballSprites[2][8];
 
 // 更新角色精灵图
@@ -379,7 +380,7 @@ static const std::vector<int> C_MAJOR_SCALE = {60, 62, 64, 65, 67, 69, 71};
 // ─────────────────────────────────────────────────────────────
 //  电量显示 HUD (按 BtnB 触发，3秒后自动消失，重力自适应方位与旋转，超强滤波防抖)
 // ─────────────────────────────────────────────────────────────
-static M5Canvas battSprite(&M5Cardputer.Display);
+static M5Canvas battSprite(&hardware::display());
 static uint32_t batteryShowUntilMs = 0;
 static float    filteredBatteryPercent = -1.0f;
 static int      lockedDisplayBattLevel = -1; // 触发本次显示时锁定的数值
@@ -870,7 +871,7 @@ void setup() {
     }
 
     auto cfg = M5.config(); M5Cardputer.begin(cfg, true);
-    M5Cardputer.Display.setRotation(1); M5Cardputer.Display.setBrightness(SYSTEM_BRIGHTNESS);
+    hardware::display().setRotation(1); hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
     M5.Speaker.begin(); M5.Speaker.setVolume(SYSTEM_VOLUME);
     canvas.createSprite(SCREEN_W, SCREEN_H); M5.Imu.init();
     
@@ -945,7 +946,7 @@ void loop() {
             currentMode = (PhysicsMode)nextMode;
 
             if (currentMode == MODE_FLIP) {
-                M5Cardputer.Display.setRotation(1);
+                hardware::display().setRotation(1);
                 if (canvas.width() != 240) {
                     canvas.deleteSprite();
                     canvas.createSprite(240, 135);
@@ -953,7 +954,7 @@ void loop() {
                 initFluidForMode(currentMode); // 释放竖屏流体资源
                 initParticlesFLIP();           // 根据当前模式的粒子密度要求重建横屏物理粒子！
             } else {
-                M5Cardputer.Display.setRotation(0);
+                hardware::display().setRotation(0);
                 if (canvas.width() != 135) {
                     canvas.deleteSprite();
                     canvas.createSprite(135, 240);
@@ -1009,8 +1010,8 @@ void loop() {
         if (isSleeping) {
             if (deltaA > WAKE_IMU_THRESHOLD || hasInput) {
                 isSleeping = false;
-                M5Cardputer.Display.wakeup();
-                M5Cardputer.Display.setBrightness(SYSTEM_BRIGHTNESS);
+                hardware::display().wakeup();
+                hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
                 lastMotionMs = millis();
             } else {
                 delay(50);
@@ -1023,8 +1024,8 @@ void loop() {
 
             if (millis() - lastMotionMs > SLEEP_TIMEOUT_MS) {
                 isSleeping = true;
-                M5Cardputer.Display.setBrightness(0);
-                M5Cardputer.Display.sleep();
+                hardware::display().setBrightness(0);
+                hardware::display().sleep();
                 return;
             }
         }

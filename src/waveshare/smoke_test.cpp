@@ -1,7 +1,7 @@
 #include <Arduino.h>
-#include "waveshare_display.h"
+#include "../hardware/display.h"
 
-WaveshareDisplay display;
+lgfx::LGFX_Device& display = hardware::display();
 
 void setup()
 {
