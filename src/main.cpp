@@ -10,7 +10,7 @@
 #include "character_assets.h"
 #include "flip.h"
 #include "hardware/display.h"
-
+#include "hardware/board.h"
 
 // ─────────────────────────────────────────────────────────────
 //  物理模式与数据结构
@@ -865,12 +865,8 @@ static void initParticlesFLIP() {
 void setup() {
     // ★ 首要任务：在一切初始化之前，将 Hat2 总线所有可能的控制引脚全部强制拉低
     // 防止 GPIO 浮空导致振动模块上电即启动
-    for (int pin : {0, 1, 7, 8}) {
-        pinMode(pin, OUTPUT);
-        digitalWrite(pin, LOW);
-    }
+    hardware::begin();
 
-    auto cfg = M5.config(); M5Cardputer.begin(cfg, true);
     hardware::display().setRotation(1); hardware::display().setBrightness(SYSTEM_BRIGHTNESS);
     M5.Speaker.begin(); M5.Speaker.setVolume(SYSTEM_VOLUME);
     canvas.createSprite(SCREEN_W, SCREEN_H); M5.Imu.init();

@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "../hardware/display.h"
+#include "../hardware/board.h"
 
 lgfx::LGFX_Device& display = hardware::display();
 
@@ -10,7 +11,7 @@ void setup()
 
     Serial.println();
     Serial.println("==============================");
-    Serial.println("LiquidDuck Waveshare Smoke Test");
+    Serial.println("LiquidDuck Waveshare Board HAL Smoke Test");
     Serial.println("==============================");
 
     Serial.printf(
@@ -45,9 +46,9 @@ void setup()
     // Initialise the Waveshare LCD.
     Serial.println("Initialising display...");
 
-    display.init();
-    display.setRotation(0);
-    display.setBrightness(100);
+    hardware::begin();
+    hardware::display().setRotation(0);
+    hardware::display().setBrightness(100);
 
     Serial.printf(
         "Display dimensions: %d x %d\n",
