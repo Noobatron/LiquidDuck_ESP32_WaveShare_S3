@@ -965,16 +965,73 @@ void setup()
     hardware::audio::setVolume(SYSTEM_VOLUME);
 
     // Allocate the application framebuffer.
-    if (!canvas.createSprite(SCREEN_W, SCREEN_H))
-    {
-        Serial.println("FAIL: Canvas allocation");
+    // Allocate the application framebuffer.
 
-        while (true)
+#ifdef LIQUIDDUCK_WAVESHARE
+
+    unsigned long heapBeforeCanvas = ESP.getFreeHeap();
+    unsigned long psramBeforeCanvas = ESP.getFreePsram();
+
+    // Prefer internal RAM for faster rendering.
+    canvas.setPsram(false);
+
+    Serial.println("Canvas: attempting internal RAM");
+
+#endif
+
+    void* canvasBuffer = canvas.createSprite(
+        SCREEN_W,
+        SCREEN_H
+    );
+
+    #ifdef LIQUIDDUCK_WAVESHARE
+
+        // Fall back to PSRAM if internal allocation fails.
+        if (!canvasBuffer && psramFound())
         {
-            delay(1000);
-        }
-    }
+            Serial.println(
+                "Canvas: internal allocation failed, trying PSRAM"
+            );
 
+            canvas.deleteSprite();
+            canvas.setPsram(true);
+
+            canvasBuffer = canvas.createSprite(
+                SCREEN_W,
+                SCREEN_H
+            );
+        }
+
+    #endif
+
+        if (!canvasBuffer)
+        {
+            Serial.println("FAIL: Canvas allocation");
+
+            while (true)
+            {
+                delay(1000);
+            }
+        }
+
+    #ifdef LIQUIDDUCK_WAVESHARE
+
+        Serial.printf(
+            "Canvas heap consumed: %ld bytes\n",
+            (long)heapBeforeCanvas - (long)ESP.getFreeHeap()
+        );
+
+        Serial.printf(
+            "Canvas PSRAM consumed: %ld bytes\n",
+            (long)psramBeforeCanvas - (long)ESP.getFreePsram()
+        );
+
+        Serial.printf(
+            "Pressure iterations: %d\n",
+            FLIP_PRESSURE_ITERS
+        );
+
+    #endif
     Serial.printf(
         "PASS: Canvas allocated: %d x %d\n",
         canvas.width(),
@@ -1072,7 +1129,17 @@ void loop() {
     static uint32_t lastLoopMs = millis();
     uint32_t nowLoop = millis();
     float dt = (nowLoop - lastLoopMs) / 1000.0f;
-    if (dt > 0.033f) dt = 0.033f; // 限制最大步长
+    #ifdef LIQUIDDUCK_WAVESHARE
+
+        // Allow limited catch-up after a slow frame.
+        if (dt > 0.050f) dt = 0.050f;
+
+    #else
+
+        // Preserve original StickS3 behaviour.
+        if (dt > 0.033f) dt = 0.033f;
+
+    #endif
     if (dt <= 0.0f) dt = 0.001f;
     lastLoopMs = nowLoop;
 
@@ -1098,25 +1165,31 @@ void loop() {
             }
             currentMode = (PhysicsMode)nextMode;
 
-            if (currentMode == MODE_FLIP) {
+                        if (currentMode == MODE_FLIP) {
                 hardware::display().setRotation(1);
+
                 if (canvas.width() != 240) {
                     canvas.deleteSprite();
                     canvas.createSprite(240, 135);
                 }
-                initFluidForMode(currentMode); // 释放竖屏流体资源
-                initParticlesFLIP();           // 根据当前模式的粒子密度要求重建横屏物理粒子！
+
+                initFluidForMode(currentMode);
+                initParticlesFLIP();
+
             } else {
                 hardware::display().setRotation(0);
+
                 if (canvas.width() != 135) {
                     canvas.deleteSprite();
                     canvas.createSprite(135, 240);
                 }
+
                 if (fluid) {
                     flip_destroy(fluid);
                     fluid = nullptr;
                 }
-                initFluidForMode(currentMode); // 重新分配和创建目标像素大小的竖屏流体空间
+
+                initFluidForMode(currentMode);
             }
             duck.x = duck.lastX = screen_to_sim_x(240 / 2.0f);
             duck.y = duck.lastY = screen_to_sim_y(135 / 2.0f);
@@ -1246,16 +1319,52 @@ void loop() {
         duck.angle += duck.aVel;
     }
     
-    updateClouds(dt);
-    // 使用真实时间步长，确保不会因为降帧而变成“慢动作”
-    if (currentMode == MODE_FLIP) {
-        float flipDt = dt * 0.5f;
-        physicsStepFLIP(flipDt);
-        physicsStepFLIP(flipDt);
-    } else {
-        physicsStepBOTTLE(dt);
-    }
+        updateClouds(dt);
 
+            if (currentMode == MODE_FLIP) {
+
+        #ifdef LIQUIDDUCK_WAVESHARE
+
+                static float physicsAccumulator = 0.0f;
+
+                constexpr float FIXED_PHYSICS_DT = 1.0f / 60.0f;
+                constexpr int MAX_PHYSICS_STEPS = 3;
+
+                // Accumulate elapsed real time.
+                physicsAccumulator += dt;
+
+                // Prevent excessive catch-up after a slow frame.
+                const float maxAccumulatedTime =
+                    FIXED_PHYSICS_DT * MAX_PHYSICS_STEPS;
+
+                if (physicsAccumulator > maxAccumulatedTime) {
+                    physicsAccumulator = maxAccumulatedTime;
+                }
+
+                int steps = 0;
+
+                while (physicsAccumulator >= FIXED_PHYSICS_DT &&
+                    steps < MAX_PHYSICS_STEPS) {
+
+                    physicsStepFLIP(FIXED_PHYSICS_DT);
+
+                    physicsAccumulator -= FIXED_PHYSICS_DT;
+                    steps++;
+                }
+
+        #else
+
+                // Preserve original StickS3 physics behaviour.
+                float flipDt = dt * 0.5f;
+
+                physicsStepFLIP(flipDt);
+                physicsStepFLIP(flipDt);
+
+        #endif
+
+            } else {
+                physicsStepBOTTLE(dt);
+            }
     if (currentMode == MODE_FLIP) renderFrameFLIP();
     else renderFrameBOTTLE();
     updateVibrator(); // 震动引擎：每帧采集能量并更新 PWM 输出

@@ -22,7 +22,7 @@ public:
             cfg.spi_mode = 0;
 
             // Initial validated SPI frequency for hardware integration.
-            cfg.freq_write = 40000000;
+            cfg.freq_write = 80000000;
             cfg.freq_read = 10000000;
 
             cfg.spi_3wire = true;
