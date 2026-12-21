@@ -42,6 +42,12 @@ namespace touch
         uint16_t lastTapX = 0;
         uint16_t lastTapY = 0;
 
+        // Long press is a one-frame event, once per observed contact.
+        bool longPressed = false;
+        bool longPressEligible = false;
+        bool longPressFired = false;
+        bool longPressBlocked = false;
+
         uint16_t x = 0;
         uint16_t y = 0;
         uint32_t lastContactMs = 0;
@@ -72,6 +78,8 @@ namespace touch
     constexpr uint32_t DOUBLE_TAP_WINDOW_MS = 450;
     constexpr int32_t TAP_MOVEMENT_PX = 14;
     constexpr int32_t DOUBLE_TAP_DISTANCE_PX = 45;
+    constexpr uint32_t LONG_PRESS_DURATION_MS = 750;
+    constexpr int32_t LONG_PRESS_MOVEMENT_PX = 14;
 
     inline bool withinDistance(uint16_t x1, uint16_t y1,
                                uint16_t x2, uint16_t y2,
@@ -82,12 +90,17 @@ namespace touch
         return dx*dx + dy*dy <= radius*radius;
     }
 
-    inline bool isNonTapGesture(uint8_t gesture)
+    inline bool isSwipeGesture(uint8_t gesture)
     {
         return gesture == WaveshareTouch::SWIPE_UP ||
                gesture == WaveshareTouch::SWIPE_DOWN ||
                gesture == WaveshareTouch::SWIPE_LEFT ||
-               gesture == WaveshareTouch::SWIPE_RIGHT ||
+               gesture == WaveshareTouch::SWIPE_RIGHT;
+    }
+
+    inline bool isNonTapGesture(uint8_t gesture)
+    {
+        return isSwipeGesture(gesture) ||
                gesture == WaveshareTouch::LONG_PRESS;
     }
 
@@ -98,6 +111,7 @@ namespace touch
         s.pressed = false;
         s.dragAvailable = false;
         s.doubleTapped = false;
+        s.longPressed = false;
 
         if (!s.initialised)
         {
@@ -121,6 +135,11 @@ namespace touch
             s.down = false;
             s.tapEligible = false;
             s.tapWaiting = false;
+
+            // Do not trigger a hold on stale contact data. A fresh DOWN
+            // or an observed release is required to re-arm after timeout.
+            s.longPressEligible = false;
+            s.longPressBlocked = true;
         }
 
         WaveshareTouch::TouchData sample;
@@ -170,6 +189,9 @@ namespace touch
 
             s.down = false;
             s.tapEligible = false;
+            s.longPressEligible = false;
+            s.longPressFired = false;
+            s.longPressBlocked = false;
             return;
         }
 
@@ -200,6 +222,14 @@ namespace touch
             s.pressX = sample.x;
             s.pressY = sample.y;
             s.tapEligible = !isNonTapGesture(sample.gesture);
+
+            if (sample.event == WaveshareTouch::DOWN)
+            {
+                s.longPressBlocked = false;
+            }
+            s.longPressEligible =
+                !s.longPressBlocked && !isSwipeGesture(sample.gesture);
+            s.longPressFired = false;
         }
         else if (!withinDistance(sample.x, sample.y, s.pressX, s.pressY,
                                  TAP_MOVEMENT_PX) ||
@@ -208,6 +238,30 @@ namespace touch
         {
             s.tapEligible = false;
             s.tapWaiting = false;
+        }
+
+        // Movement or a swipe cancels long-press recognition for the
+        // remainder of this touch, even if the finger returns to its origin.
+        if (!withinDistance(sample.x, sample.y, s.pressX, s.pressY,
+                            LONG_PRESS_MOVEMENT_PX) ||
+            isSwipeGesture(sample.gesture))
+        {
+            s.longPressEligible = false;
+        }
+
+        // Only trigger on a fresh, valid contact packet, never a timer
+        // alone. A held finger must continue reporting contact.
+        const uint32_t heldMs = now - s.pressStartedMs;
+        if (s.longPressEligible && !s.longPressFired &&
+            heldMs >= LONG_PRESS_DURATION_MS)
+        {
+            s.longPressed = true;
+            s.longPressFired = true;
+            s.tapEligible = false;
+            s.tapWaiting = false;
+            Serial.printf("TOUCH LONG PRESS | X: %u | Y: %u | Held: %lu ms\n",
+                          (unsigned)sample.x, (unsigned)sample.y,
+                          (unsigned long)heldMs);
         }
 
         if (!newPress && (sample.x != s.x || sample.y != s.y))
@@ -251,6 +305,12 @@ namespace touch
         return state().doubleTapped;
     }
 
+    // True only in the frame in which a stationary hold is recognised.
+    inline bool wasLongPressed()
+    {
+        return state().longPressed;
+    }
+
     // Coordinates are valid for the current frame's press only.
     inline bool getPressPosition(uint16_t& x, uint16_t& y)
     {
@@ -287,6 +347,7 @@ namespace touch
     inline bool wasPressed() { return false; }
     inline bool isPressed() { return false; }
     inline bool wasDoubleTapped() { return false; }
+    inline bool wasLongPressed() { return false; }
     inline bool getPressPosition(uint16_t&, uint16_t&) { return false; }
     inline bool getDragSample(DragSample&) { return false; }
 

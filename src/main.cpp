@@ -15,6 +15,10 @@
 #include "hardware/imu.h"
 #include "hardware/peripherals.h"
 
+#ifdef LIQUIDDUCK_WAVESHARE
+#include "waveshare/waveshare_bottle.h"
+#endif
+
 // ─────────────────────────────────────────────────────────────
 //  物理模式与数据结构
 // ─────────────────────────────────────────────────────────────
@@ -24,7 +28,11 @@ enum PhysicsMode {
     MODE_GRADIENT_PIXEL, 
     MODE_BOTTLE 
 };
+#if defined(LIQUIDDUCK_WAVESHARE) && defined(LIQUIDDUCK_WAVESHARE_BOTTLE_TEST)
+static PhysicsMode currentMode = MODE_BOTTLE;
+#else
 static PhysicsMode currentMode = MODE_FLIP;
+#endif
 static int currentCharacterIndex = 0; // 当前角色索引
 static uint32_t currentBgColor = COLOR_BG_BLUE; // 当前背景色
 
@@ -229,7 +237,7 @@ static uint32_t getPixelGradientColor(float density) {
     return PIXEL_PALETTES[currentPixelPaletteIndex][idx];
 }
 
-static void initFluidForMode(PhysicsMode mode) {
+static void destroyBottleSimulation() {
     if (bottleFluid) {
         flip_destroy(bottleFluid);
         bottleFluid = nullptr;
@@ -238,6 +246,19 @@ static void initFluidForMode(PhysicsMode mode) {
         free(bottleGrid);
         bottleGrid = nullptr;
     }
+}
+
+static bool initFluidForMode(PhysicsMode mode) {
+    if (mode == MODE_FLIP)
+    {
+        destroyBottleSimulation();
+        return true;
+    }
+
+#ifndef LIQUIDDUCK_WAVESHARE
+    // Retain the original StickS3 allocation order.
+    destroyBottleSimulation();
+#endif
 
     int gridW = 0;
     int gridH = 0;
@@ -248,38 +269,73 @@ static void initFluidForMode(PhysicsMode mode) {
     float flipRatio = 0.9f;
 
     if (mode == MODE_BOTTLE) {
+#ifdef LIQUIDDUCK_WAVESHARE
+        gridW = waveshare::bottle::GRID_SIZE;
+        gridH = waveshare::bottle::GRID_SIZE;
+#else
         gridW = FLUID_WIDTH_BOTTLE; // 27
         gridH = FLUID_HEIGHT_BOTTLE; // 48
+#endif
         gravity = FLUID_GRAVITY_BOTTLE; // 16.0f
         pushIters = 1;
         pressIters = 12;
         flipRatio = FLIP_RATIO_BOTTLE;
     } else if (mode == MODE_SOLID_PIXEL || mode == MODE_GRADIENT_PIXEL) {
+#ifdef LIQUIDDUCK_WAVESHARE
+        gridW = waveshare::bottle::PIXEL_GRID_SIZE;
+        gridH = waveshare::bottle::PIXEL_GRID_SIZE;
+#else
         gridW = 14;
         gridH = 24;
+#endif
         fillRatio = FLUID_FILL_RATIO_PIXEL;
         gravity = 24.0f;
         pushIters = 1;
         pressIters = 16;
         flipRatio = FLIP_RATIO_PIXEL;
     } else {
-        return;
+        return false;
     }
-
-    currentFluidW = gridW;
-    currentFluidH = gridH;
 
     float simW = 1.0f;
-    float simH = simW * ((float)gridH / (float)gridW);
-    bottleFluid = flip_create(simW, simH, gridW, gridH, fillRatio);
-    if (bottleFluid) {
-        flip_set_gravity_scale(bottleFluid, gravity);
-        flip_set_solver_quality(bottleFluid, pushIters, pressIters, flipRatio);
+#ifdef LIQUIDDUCK_WAVESHARE
+    simW = waveshare::bottle::SIM_SIZE;
+#endif
+    const float simH = simW * ((float)gridH / (float)gridW);
+
+    // Build the replacement before releasing the active grid-based mode.
+    FlipFluid* nextFluid = flip_create(simW, simH, gridW, gridH, fillRatio);
+    float* nextGrid = nextFluid
+        ? (float*)malloc(sizeof(float) * gridW * gridH)
+        : nullptr;
+
+    if (!nextFluid || !nextGrid)
+    {
+        flip_destroy(nextFluid);
+        free(nextGrid);
+        Serial.println("FAIL: Grid simulation allocation");
+        return false;
     }
-    bottleGrid = (float*)malloc(sizeof(float) * gridW * gridH);
-    if (bottleGrid) {
-        memset(bottleGrid, 0, sizeof(float) * gridW * gridH);
-    }
+
+    memset(nextGrid, 0, sizeof(float) * gridW * gridH);
+    flip_set_gravity_scale(nextFluid, gravity);
+    flip_set_solver_quality(nextFluid, pushIters, pressIters, flipRatio);
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    waveshare::bottle::configureCircularTank(nextFluid, SCREEN_W, gridW);
+    int particles = 0;
+    flip_get_particles(nextFluid, &particles, nullptr, nullptr);
+    Serial.printf("Circular %s tank: %d x %d | Particles: %d | Pressure iterations: %d\n",
+                  mode == MODE_BOTTLE ? "Bottle" : "Pixel",
+                  gridW, gridH, particles, pressIters);
+#endif
+
+    destroyBottleSimulation();
+    bottleFluid = nextFluid;
+    bottleGrid = nextGrid;
+    currentFluidW = gridW;
+    currentFluidH = gridH;
+    return true;
 }
 
 static std::vector<uint8_t> particleColors;
@@ -592,7 +648,19 @@ inline float distSq(float dx, float dy) { return dx * dx + dy * dy; }
 
 
 static void physicsStepBOTTLE(float dt) {
-    if (!bottleFluid) return;
+    if (!bottleFluid || !bottleGrid) return;
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    // Reuse the validated planar gravity mapping and low-pass filter.
+    // The Bottle solver applies its own gravity scale to acceleration in g.
+    const float gx = waveshare::bottle::gravityInG(imuGX, GRAVITY_STRENGTH);
+    const float gy = waveshare::bottle::gravityInG(imuGY, GRAVITY_STRENGTH);
+    flip_step(bottleFluid, dt, gx, gy);
+    if (currentMode == MODE_BOTTLE)
+    {
+        flip_get_led_grid(bottleFluid, bottleGrid, currentFluidW, currentFluidH);
+    }
+#else
     float ax, ay, az;
     hardware::imu::getAccel(&ax, &ay, &az);
     float gx = -ay;
@@ -610,17 +678,30 @@ static void physicsStepBOTTLE(float dt) {
     if (currentShake > 0.5f) {
         frameEnergy = fmaxf(frameEnergy, currentShake * 100.0f);
     }
+#endif
 }
 
 static void renderFrameBOTTLE() {
+    if (!bottleFluid || !bottleGrid) return;
     uint32_t bg32 = (currentMode == MODE_BOTTLE) ? OCEAN_PALETTE[0] : PIXEL_PALETTES[currentPixelPaletteIndex][0];
     canvas.fillSprite(rgb32to16(bg32));
+#ifdef LIQUIDDUCK_WAVESHARE
+    const float cellW = (float)canvas.width() / currentFluidW;
+    const float cellH = (float)canvas.height() / currentFluidH;
+#else
     float cellW = 135.0f / currentFluidW;
     float cellH = 240.0f / currentFluidH;
+#endif
 
     if (currentMode == MODE_SOLID_PIXEL || currentMode == MODE_GRADIENT_PIXEL) {
         // ================= 赛博像素流体模式 (无分摊、孤立粒子点电荷累加引擎) =================
         // 专门开辟一块临时点密度网格，将每个粒子当成完美的“单格点”，彻底打破双线性插值带来的 4 格马赛克效应！
+#ifdef LIQUIDDUCK_WAVESHARE
+        // Reuse the allocated grid instead of allocating/freeing every frame.
+        float* tempGrid = bottleGrid;
+        waveshare::bottle::accumulatePixelGrid(bottleFluid, tempGrid, currentFluidW);
+        if (tempGrid) {
+#else
         float* tempGrid = (float*)malloc(sizeof(float) * currentFluidW * currentFluidH);
         if (tempGrid) {
             memset(tempGrid, 0, sizeof(float) * currentFluidW * currentFluidH);
@@ -638,7 +719,8 @@ static void renderFrameBOTTLE() {
                     tempGrid[gx * currentFluidH + gy] += 1.0f; // 100% 力量加给它当前所在的唯一单格子
                 }
             }
-            
+#endif
+
             for (int x = 0; x < currentFluidW; x++) {
                 for (int y = 0; y < currentFluidH; y++) {
                     float density = tempGrid[x * currentFluidH + y];
@@ -659,7 +741,9 @@ static void renderFrameBOTTLE() {
                     }
                 }
             }
+#ifndef LIQUIDDUCK_WAVESHARE
             free(tempGrid);
+#endif
         }
     } else {
         // ================= 原生柔连海洋瓶模式 (采用双线性插值平滑渐变波浪) =================
@@ -669,7 +753,16 @@ static void renderFrameBOTTLE() {
                 if (density > 0.1f) {
                     uint32_t color32 = getFluidColor(density);
                     uint16_t color16 = rgb32to16(color32);
+#ifdef LIQUIDDUCK_WAVESHARE
+                    // At 32 x 32, cells alternate between 7 and 8 pixels.
+                    const int left = waveshare::bottle::cellEdge(x, canvas.width(), currentFluidW);
+                    const int right = waveshare::bottle::cellEdge(x + 1, canvas.width(), currentFluidW);
+                    const int top = waveshare::bottle::cellEdge(y, canvas.height(), currentFluidH);
+                    const int bottom = waveshare::bottle::cellEdge(y + 1, canvas.height(), currentFluidH);
+                    canvas.fillRect(left, top, right - left, bottom - top, color16);
+#else
                     canvas.fillRect(lrintf(x * cellW), lrintf(y * cellH), (int)ceilf(cellW), (int)ceilf(cellH), color16);
+#endif
                 }
             }
         }
@@ -867,6 +960,34 @@ static void triggerTouchDragFLIP(const hardware::touch::DragSample& drag)
     }
 }
 
+static void triggerTouchSplashGrid(uint16_t x, uint16_t y)
+{
+    const int affected = waveshare::bottle::splash(bottleFluid, x, y, SCREEN_W, currentFluidW);
+    Serial.printf("%s SPLASH | X: %u | Y: %u | Particles: %d\n",
+                  currentMode == MODE_BOTTLE ? "BOTTLE" : "PIXEL",
+                  (unsigned)x, (unsigned)y, affected);
+}
+
+static void triggerTouchDragGrid(const hardware::touch::DragSample& drag)
+{
+    const int dx = (int)drag.toX - (int)drag.fromX;
+    const int dy = (int)drag.toY - (int)drag.fromY;
+    if (dx == 0 && dy == 0) return;
+
+    const int affected = waveshare::bottle::drag(bottleFluid,
+        drag.fromX, drag.fromY, drag.toX, drag.toY, drag.elapsedMs, SCREEN_W, currentFluidW);
+
+    static uint32_t lastReport = 0;
+    const uint32_t now = millis();
+    if (now - lastReport >= 250)
+    {
+        lastReport = now;
+        Serial.printf("%s DRAG | dx: %d | dy: %d | Particles: %d\n",
+                      currentMode == MODE_BOTTLE ? "BOTTLE" : "PIXEL",
+                      dx, dy, affected);
+    }
+}
+
 #endif
 
 static void renderFrameFLIP() {
@@ -1050,6 +1171,13 @@ static void initParticlesFLIP() {
     if (fluid) flip_destroy(fluid);
     float fillRatio = FLUID_FILL_RATIO;
     fluid = flip_create(SCREEN_W, SCREEN_H, FLIP_GRID_W, FLIP_GRID_H, fillRatio);
+#ifdef LIQUIDDUCK_WAVESHARE
+    if (!fluid)
+    {
+        // Leave the currently active Bottle simulation untouched on failure.
+        return;
+    }
+#endif
     if (fluid) {
         flip_set_gravity_scale(fluid, 1.0f);
         flip_set_solver_quality(fluid, FLIP_PUSH_ITERS, FLIP_PRESSURE_ITERS, FLIP_RATIO);
@@ -1092,6 +1220,90 @@ static void initParticlesFLIP() {
     duck.vx = duck.vy = 0.0f; duck.angle = duck.aVel = 0.0f;
 }
 
+#ifdef LIQUIDDUCK_WAVESHARE
+static const char* waveshareModeName(PhysicsMode mode)
+{
+    switch (mode)
+    {
+        case MODE_FLIP: return "FLIP";
+        case MODE_BOTTLE: return "BOTTLE";
+        case MODE_SOLID_PIXEL: return "SOLID PIXEL";
+        case MODE_GRADIENT_PIXEL: return "GRADIENT PIXEL";
+        default: return "UNKNOWN";
+    }
+}
+
+#ifndef LIQUIDDUCK_WAVESHARE_BOTTLE_TEST
+// Keep the active solver until the replacement is successfully created.
+// Both modes share the existing 240 x 240 canvas and display orientation.
+static bool switchWaveshareMode()
+{
+    const PhysicsMode previous = currentMode;
+    PhysicsMode next = MODE_FLIP;
+
+    // Original LiquidDuck mode order.
+    switch (previous)
+    {
+        case MODE_FLIP: next = MODE_SOLID_PIXEL; break;
+        case MODE_SOLID_PIXEL: next = MODE_GRADIENT_PIXEL; break;
+        case MODE_GRADIENT_PIXEL: next = MODE_BOTTLE; break;
+        case MODE_BOTTLE: next = MODE_FLIP; break;
+        default: return false;
+    }
+
+    if (next == MODE_FLIP)
+    {
+        initParticlesFLIP();
+        if (!fluid)
+        {
+            Serial.println("MODE SWITCH FAILED | BOTTLE remains active");
+            return false;
+        }
+
+        destroyBottleSimulation();
+        initClouds();
+        // FLIP sprites and the selected theme/character were retained.
+    }
+    else if (previous == MODE_SOLID_PIXEL && next == MODE_GRADIENT_PIXEL)
+    {
+        // Only the renderer changes, so preserve fluid, palette and grid.
+        if (!bottleFluid || !bottleGrid) return false;
+    }
+    else
+    {
+        if (!initFluidForMode(next))
+        {
+            Serial.printf("MODE SWITCH FAILED | %s remains active\n",
+                          waveshareModeName(previous));
+            return false;
+        }
+
+        // Release the old FLIP solver only after the new grid solver exists.
+        if (fluid)
+        {
+            flip_destroy(fluid);
+            fluid = nullptr;
+        }
+    }
+
+    currentMode = next;
+
+    frameEnergy = 0.0f;
+    vibrLevel = 0.0f;
+    flip_boundary_energy = 0.0f;
+    fpsCount = fpsDisplay = 0;
+    fpsLastMs = millis();
+
+    Serial.printf("MODE SWITCH | %s -> %s | Canvas: %d x %d | Heap: %lu | PSRAM: %lu\n",
+                  waveshareModeName(previous), waveshareModeName(currentMode),
+                  canvas.width(), canvas.height(),
+                  (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getFreePsram());
+    return true;
+}
+#endif
+#endif
+
 void setup()
 {
 #ifdef LIQUIDDUCK_WAVESHARE
@@ -1101,7 +1313,11 @@ void setup()
 
     Serial.println();
     Serial.println("==============================");
+#ifdef LIQUIDDUCK_WAVESHARE_BOTTLE_TEST
+    Serial.println("LiquidDuck Waveshare Bottle Test");
+#else
     Serial.println("LiquidDuck Waveshare Application");
+#endif
     Serial.println("==============================");
 
     Serial.printf("Initial heap: %lu bytes\n",
@@ -1193,10 +1409,13 @@ void setup()
             (long)psramBeforeCanvas - (long)ESP.getFreePsram()
         );
 
-        Serial.printf(
-            "Pressure iterations: %d\n",
-            FLIP_PRESSURE_ITERS
-        );
+        if (currentMode == MODE_FLIP)
+        {
+            Serial.printf(
+                "Pressure iterations: %d\n",
+                FLIP_PRESSURE_ITERS
+            );
+        }
 
     #endif
     Serial.printf(
@@ -1246,6 +1465,17 @@ void setup()
     else
     {
         initFluidForMode(currentMode);
+#ifdef LIQUIDDUCK_WAVESHARE
+        if (!bottleFluid || !bottleGrid)
+        {
+            Serial.println("FAIL: Bottle initialisation");
+            while (true)
+            {
+                delay(1000);
+            }
+        }
+        Serial.println("PASS: Bottle initialised");
+#endif
     }
 
     // Initialise particle graphics.
@@ -1276,6 +1506,26 @@ void setup()
 
 void loop() {
     hardware::input::update(); // 统一使用 M5Unified 的更新逻辑
+#ifdef LIQUIDDUCK_WAVESHARE
+    bool allowTouch = true;
+#ifndef LIQUIDDUCK_WAVESHARE_BOTTLE_TEST
+    // Consume the rest of the mode-switching contact. Holding or moving
+    // the same finger must not operate the newly selected simulation.
+    static bool suppressTouchUntilRelease = false;
+    // A fresh press also recovers if the preceding release was missed.
+    if (!hardware::touch::isPressed() || hardware::touch::wasPressed())
+    {
+        suppressTouchUntilRelease = false;
+    }
+    if (!suppressTouchUntilRelease && hardware::touch::wasLongPressed())
+    {
+        switchWaveshareMode();
+        suppressTouchUntilRelease = true;
+    }
+    allowTouch = !suppressTouchUntilRelease;
+#endif
+#endif
+
     updateBatteryFilter(); // 持续平稳后台滤波
     static bool lastKbdPressed = false;
 
@@ -1283,7 +1533,10 @@ void loop() {
     // 兼容判定：Cardputer 键盘按下 OR 任何设备的 BtnA (StickS3 正面按键) 按下
     bool currentKbdPressed = hardware::input::keyboardPressed();
     bool btnAPressed = hardware::input::buttonAPressed();
-    
+#ifdef LIQUIDDUCK_WAVESHARE
+    btnAPressed = btnAPressed && allowTouch;
+#endif
+
     if ((currentKbdPressed && !lastKbdPressed) || btnAPressed) {
         switch (currentMode) {
             case MODE_FLIP:
@@ -1300,13 +1553,27 @@ void loop() {
                 triggerExplosionFLIP();
 #endif
                 break;
+#ifdef LIQUIDDUCK_WAVESHARE
+            case MODE_BOTTLE:
+            case MODE_SOLID_PIXEL:
+            case MODE_GRADIENT_PIXEL:
+            {
+                uint16_t x = 0;
+                uint16_t y = 0;
+                if (hardware::touch::getPressPosition(x, y))
+                {
+                    triggerTouchSplashGrid(x, y);
+                }
+                break;
+            }
+#endif
             default: break;
         }
     }
     lastKbdPressed = currentKbdPressed;
 
 #ifdef LIQUIDDUCK_WAVESHARE
-    if (currentMode == MODE_FLIP)
+    if (currentMode == MODE_FLIP && allowTouch)
     {
         hardware::touch::DragSample drag;
         if (hardware::touch::getDragSample(drag))
@@ -1318,6 +1585,24 @@ void loop() {
         {
             switchTheme();
             playKeyTone();
+        }
+    }
+    else if (allowTouch)
+    {
+        hardware::touch::DragSample drag;
+        if (hardware::touch::getDragSample(drag))
+        {
+            triggerTouchDragGrid(drag);
+        }
+
+        if (hardware::touch::wasDoubleTapped())
+        {
+            // Reuse the original eight pixel/ocean palettes without
+            // reallocating the canvas or the current simulation.
+            currentPixelPaletteIndex = (currentPixelPaletteIndex + 1) % PIXEL_PALETTE_COUNT;
+            Serial.printf("%s PALETTE SWITCH | Index: %d\n",
+                          currentMode == MODE_BOTTLE ? "BOTTLE" : "PIXEL",
+                          currentPixelPaletteIndex);
         }
     }
 #endif
@@ -1342,6 +1627,8 @@ void loop() {
     // ─────────────────────────────────────────────────────────────
     //  按键交互逻辑 (BtnB: 短按切主题，长按切模式，同时显示电量)
     // ─────────────────────────────────────────────────────────────
+#ifndef LIQUIDDUCK_WAVESHARE
+    // The original physical buttons still cycle all StickS3 modes.
     static bool btnBLongPressed = false;
     
     // 只要按下 BtnB 即刻唤醒/延长电量显示 3 秒
@@ -1414,6 +1701,7 @@ void loop() {
         }
         btnBLongPressed = false; // 重置长按标志
     }
+#endif
 
     if (hardware::imu::isEnabled()) {
         hardware::imu::update();
@@ -1525,52 +1813,62 @@ void loop() {
         duck.angle += duck.aVel;
     }
     
+#ifdef LIQUIDDUCK_WAVESHARE
+    if (currentMode == MODE_FLIP)
+    {
         updateClouds(dt);
+    }
 
-            if (currentMode == MODE_FLIP) {
+    // Both Waveshare solvers use the same bounded fixed timestep.
+    static float physicsAccumulator = 0.0f;
+    static PhysicsMode previousMode = currentMode;
+    constexpr float FIXED_PHYSICS_DT = 1.0f / 60.0f;
+    constexpr int MAX_PHYSICS_STEPS = 3;
 
-        #ifdef LIQUIDDUCK_WAVESHARE
+    if (previousMode != currentMode)
+    {
+        physicsAccumulator = 0.0f;
+        previousMode = currentMode;
+        // Allocation time from the previous mode is not simulation time.
+        dt = FIXED_PHYSICS_DT;
+    }
 
-                static float physicsAccumulator = 0.0f;
+    physicsAccumulator += dt;
+    const float maxAccumulatedTime = FIXED_PHYSICS_DT * MAX_PHYSICS_STEPS;
+    if (physicsAccumulator > maxAccumulatedTime)
+    {
+        physicsAccumulator = maxAccumulatedTime;
+    }
 
-                constexpr float FIXED_PHYSICS_DT = 1.0f / 60.0f;
-                constexpr int MAX_PHYSICS_STEPS = 3;
+    int steps = 0;
+    while (physicsAccumulator >= FIXED_PHYSICS_DT && steps < MAX_PHYSICS_STEPS)
+    {
+        if (currentMode == MODE_FLIP)
+        {
+            physicsStepFLIP(FIXED_PHYSICS_DT);
+        }
+        else
+        {
+            physicsStepBOTTLE(FIXED_PHYSICS_DT);
+        }
+        physicsAccumulator -= FIXED_PHYSICS_DT;
+        ++steps;
+    }
+#else
+    // Preserve the original StickS3 physics stepping.
+    updateClouds(dt);
+    if (currentMode == MODE_FLIP)
+    {
+        float flipDt = dt * 0.5f;
+        physicsStepFLIP(flipDt);
+        physicsStepFLIP(flipDt);
+    }
+    else
+    {
+        physicsStepBOTTLE(dt);
+    }
+#endif
 
-                // Accumulate elapsed real time.
-                physicsAccumulator += dt;
-
-                // Prevent excessive catch-up after a slow frame.
-                const float maxAccumulatedTime =
-                    FIXED_PHYSICS_DT * MAX_PHYSICS_STEPS;
-
-                if (physicsAccumulator > maxAccumulatedTime) {
-                    physicsAccumulator = maxAccumulatedTime;
-                }
-
-                int steps = 0;
-
-                while (physicsAccumulator >= FIXED_PHYSICS_DT &&
-                    steps < MAX_PHYSICS_STEPS) {
-
-                    physicsStepFLIP(FIXED_PHYSICS_DT);
-
-                    physicsAccumulator -= FIXED_PHYSICS_DT;
-                    steps++;
-                }
-
-        #else
-
-                // Preserve original StickS3 physics behaviour.
-                float flipDt = dt * 0.5f;
-
-                physicsStepFLIP(flipDt);
-                physicsStepFLIP(flipDt);
-
-        #endif
-
-            } else {
-                physicsStepBOTTLE(dt);
-            }
     if (currentMode == MODE_FLIP) renderFrameFLIP();
     else renderFrameBOTTLE();
     updateVibrator(); // 震动引擎：每帧采集能量并更新 PWM 输出
@@ -1587,8 +1885,9 @@ void loop() {
         #ifdef LIQUIDDUCK_WAVESHARE
 
             Serial.printf(
-                "FPS: %d | Heap: %lu | PSRAM: %lu | "
+                "Mode: %s | FPS: %d | Heap: %lu | PSRAM: %lu | "
                 "Gravity X: %.1f | Gravity Y: %.1f\n",
+                waveshareModeName(currentMode),
                 fpsDisplay,
                 (unsigned long)ESP.getFreeHeap(),
                 (unsigned long)ESP.getFreePsram(),
