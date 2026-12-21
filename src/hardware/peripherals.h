@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "touch.h"
 
 #ifndef LIQUIDDUCK_WAVESHARE
     #include <M5Cardputer.h>
@@ -16,11 +17,16 @@ namespace hardware
 namespace input
 {
 
+    inline void begin()
+    {
+        hardware::touch::begin();
+    }
+
 #ifdef LIQUIDDUCK_WAVESHARE
 
-    inline void update() {}
+    inline void update() { hardware::touch::update(); }
     inline bool keyboardPressed() { return false; }
-    inline bool buttonAPressed() { return false; }
+    inline bool buttonAPressed() { return hardware::touch::wasPressed(); }
     inline bool buttonBPressed() { return false; }
     inline bool buttonBDown() { return false; }
     inline bool buttonBHeldFor(uint32_t) { return false; }

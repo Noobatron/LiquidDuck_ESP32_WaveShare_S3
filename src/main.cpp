@@ -702,6 +702,173 @@ static void triggerExplosionFLIP() {
     playKeyTone();
 }
 
+#ifdef LIQUIDDUCK_WAVESHARE
+
+// Apply a local radial impulse at the actual touchscreen coordinates.
+static void triggerTouchSplashFLIP(float screenX, float screenY)
+{
+    if (!fluid || flip_scale_x <= 0.0f || flip_scale_y <= 0.0f)
+    {
+        return;
+    }
+
+    int num = 0;
+    float* pos = nullptr;
+    float* vel = nullptr;
+
+    flip_get_particles(fluid, &num, &pos, &vel);
+
+    if (num <= 0 || !pos || !vel)
+    {
+        return;
+    }
+
+    const float ex = screen_to_sim_x(screenX);
+    const float ey = screen_to_sim_y(screenY);
+
+    // Measure the interaction radius in screen pixels.
+    constexpr float TOUCH_RADIUS_PX = 60.0f;
+    constexpr float TOUCH_FORCE = EXPLOSION_FORCE * 0.65f;
+    const float radiusSq = TOUCH_RADIUS_PX * TOUCH_RADIUS_PX;
+
+    int affected = 0;
+
+    for (int i = 0; i < num; i++)
+    {
+        const float dx = pos[2*i] - ex;
+        const float dy = pos[2*i+1] - ey;
+
+        const float px = dx * flip_scale_x;
+        const float py = dy * flip_scale_y;
+        const float pixelDistanceSq = px*px + py*py;
+        const float simDistanceSq = dx*dx + dy*dy;
+
+        if (!(pixelDistanceSq < radiusSq &&
+              simDistanceSq > 0.01f))
+        {
+            continue;
+        }
+
+        const float d = sqrtf(simDistanceSq);
+        const float falloff =
+            1.0f - sqrtf(pixelDistanceSq) / TOUCH_RADIUS_PX;
+        const float impulse = TOUCH_FORCE * falloff;
+
+        vel[2*i]   += (dx / d) * impulse;
+        vel[2*i+1] += (dy / d) * impulse;
+
+        affected++;
+    }
+
+    Serial.printf("LOCAL SPLASH | X: %.0f | Y: %.0f | Particles: %d\n",
+                  screenX, screenY, affected);
+}
+
+// Apply a bounded directional impulse near the swept finger path.
+static void triggerTouchDragFLIP(const hardware::touch::DragSample& drag)
+{
+    if (!fluid || flip_scale_x <= 0.0f || flip_scale_y <= 0.0f)
+    {
+        return;
+    }
+
+    const float startX = drag.fromX;
+    const float startY = drag.fromY;
+    const float dx = static_cast<float>(drag.toX) - startX;
+    const float dy = static_cast<float>(drag.toY) - startY;
+    const float travelSq = dx*dx + dy*dy;
+
+    if (travelSq < 1.0f)
+    {
+        return;
+    }
+
+    constexpr float DRAG_RADIUS_PX = 36.0f;
+    constexpr float MAX_FINGER_SPEED = 700.0f;
+    constexpr float MAX_IMPULSE = 180.0f;
+    constexpr float DRAG_COUPLING = 0.45f;
+
+    // Convert pixel movement to a target velocity in simulation units/sec.
+    const float elapsed = fmaxf(drag.elapsedMs * 0.001f, 0.016f);
+
+    float targetVX = dx / (flip_scale_x * elapsed);
+    float targetVY = dy / (flip_scale_y * elapsed);
+    const float speedSq = targetVX*targetVX + targetVY*targetVY;
+
+    if (speedSq > MAX_FINGER_SPEED * MAX_FINGER_SPEED)
+    {
+        const float scale = MAX_FINGER_SPEED / sqrtf(speedSq);
+        targetVX *= scale;
+        targetVY *= scale;
+    }
+
+    int num = 0;
+    float* pos = nullptr;
+    float* vel = nullptr;
+
+    flip_get_particles(fluid, &num, &pos, &vel);
+
+    if (num <= 0 || !pos || !vel)
+    {
+        return;
+    }
+
+    int affected = 0;
+    const float radiusSq = DRAG_RADIUS_PX * DRAG_RADIUS_PX;
+
+    for (int i = 0; i < num; i++)
+    {
+        // Find the closest point along the finger's movement segment.
+        const float px = sim_to_screen_x(pos[2*i]) - startX;
+        const float py = sim_to_screen_y(pos[2*i+1]) - startY;
+        const float t = fminf(1.0f,
+                        fmaxf(0.0f, (px*dx + py*dy) / travelSq));
+
+        const float offsetX = px - t*dx;
+        const float offsetY = py - t*dy;
+        const float distanceSq = offsetX*offsetX + offsetY*offsetY;
+
+        if (!(distanceSq < radiusSq))
+        {
+            continue;
+        }
+
+        // Blend particle velocity toward the finger velocity.
+        const float weight =
+            1.0f - sqrtf(distanceSq) / DRAG_RADIUS_PX;
+        const float coupling = weight * DRAG_COUPLING;
+
+        float impulseX = (targetVX - vel[2*i]) * coupling;
+        float impulseY = (targetVY - vel[2*i+1]) * coupling;
+        const float impulseSq = impulseX*impulseX + impulseY*impulseY;
+
+        if (impulseSq > MAX_IMPULSE * MAX_IMPULSE)
+        {
+            const float scale = MAX_IMPULSE / sqrtf(impulseSq);
+            impulseX *= scale;
+            impulseY *= scale;
+        }
+
+        // Do not change particle positions or bypass tank collisions.
+        vel[2*i] += impulseX;
+        vel[2*i+1] += impulseY;
+        affected++;
+    }
+
+    // Rate-limit diagnostics to reduce serial overhead.
+    static uint32_t lastReport = 0;
+    const uint32_t now = millis();
+
+    if (now - lastReport >= 250)
+    {
+        lastReport = now;
+        Serial.printf("TOUCH DRAG | dx: %.0f | dy: %.0f | Particles: %d\n",
+                      dx, dy, affected);
+    }
+}
+
+#endif
+
 static void renderFrameFLIP() {
     canvas.fillSprite(rgb32to16(currentBgColor));
     drawClouds(&canvas); // 恢复海洋球模式下的云朵
@@ -1100,6 +1267,7 @@ void setup()
     Serial.printf("Free PSRAM: %lu bytes\n",
         (unsigned long)ESP.getFreePsram());
 
+    hardware::input::begin();
     Serial.println("SETUP COMPLETE");
     Serial.println("==============================");
 
@@ -1119,12 +1287,40 @@ void loop() {
     if ((currentKbdPressed && !lastKbdPressed) || btnAPressed) {
         switch (currentMode) {
             case MODE_FLIP:
+#ifdef LIQUIDDUCK_WAVESHARE
+            {
+                uint16_t x = 0;
+                uint16_t y = 0;
+                if (hardware::touch::getPressPosition(x, y))
+                {
+                    triggerTouchSplashFLIP(x, y);
+                }
+            }
+#else
                 triggerExplosionFLIP();
+#endif
                 break;
             default: break;
         }
     }
     lastKbdPressed = currentKbdPressed;
+
+#ifdef LIQUIDDUCK_WAVESHARE
+    if (currentMode == MODE_FLIP)
+    {
+        hardware::touch::DragSample drag;
+        if (hardware::touch::getDragSample(drag))
+        {
+            triggerTouchDragFLIP(drag);
+        }
+
+        if (hardware::touch::wasDoubleTapped())
+        {
+            switchTheme();
+            playKeyTone();
+        }
+    }
+#endif
 
     static uint32_t lastLoopMs = millis();
     uint32_t nowLoop = millis();
@@ -1226,9 +1422,19 @@ void loop() {
         float ay = 0.0f;
         float az = 0.0f;
 
-        bool accelValid = hardware::imu::getAccel(
-            &ax, &ay, &az
-        );
+        #ifdef LIQUIDDUCK_WAVESHARE
+
+                bool accelValid = hardware::imu::getPlanarAccel(
+                    &ax, &ay
+                );
+
+        #else
+
+                bool accelValid = hardware::imu::getAccel(
+                    &ax, &ay, &az
+                );
+
+        #endif
 
         #ifdef LIQUIDDUCK_WAVESHARE
 
